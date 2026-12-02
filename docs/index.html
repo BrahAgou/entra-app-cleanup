@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src https://login.microsoftonline.com https://graph.microsoft.com; worker-src blob:; form-action 'none'; base-uri 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
 <title>Entra App Cleanup</title>
 <meta name="description" content="Sign in with your M365 admin account and clean up Entra ID app registrations: last sign-in, owners, active secrets. 100% client-side, read-only.">
 <style>
@@ -186,6 +188,8 @@ ul.todo li.bad i{color:var(--fail)} ul.todo li.warn i{color:var(--inv)} ul.todo 
 
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:40;display:none;place-items:center;padding:16px}
 .modal.on{display:grid}
+.pwbox input{width:100%;height:36px;border:1px solid var(--stroke-2);border-radius:4px;background:var(--surface);padding:0 10px}
+.pwerr{color:var(--fail);font-size:13px;min-height:18px;margin:0}
 .modal .box{background:var(--surface);border-radius:8px;padding:20px;width:min(760px,100%);display:flex;flex-direction:column;gap:10px;box-shadow:0 8px 32px rgba(0,0,0,.3)}
 .modal textarea{min-height:320px;font-family:var(--mono);font-size:12px;border:1px solid var(--stroke-2);border-radius:4px;background:var(--surface-2);padding:10px;resize:vertical}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--text);color:var(--surface);padding:8px 16px;border-radius:6px;font-weight:600;opacity:0;transition:opacity .2s;pointer-events:none;z-index:50}
@@ -370,6 +374,8 @@ ul.todo li small{color:var(--text-2)}
       <div class="actions-row"><label class="btn" for="baseFile" data-i18n="kpLoad"></label><input type="file" id="baseFile" accept=".json,application/json" hidden><select class="sel" id="histSel" aria-label="History"></select><button class="btn" type="button" id="baseClear" data-i18n="kpClear"></button></div>
     </div>
   </div>
+  <div class="card"><h2 data-i18n="stTitle"></h2><p class="sub" id="stState"></p><p class="sub" data-i18n="stSub"></p>
+    <div class="actions-row"><button class="btn primary" id="stRemember" type="button" data-i18n="stRemember"></button><button class="btn" id="stUnlock" type="button" data-i18n="stUnlock"></button><button class="btn" id="stForget" type="button" data-i18n="stForget"></button><button class="btn" id="stPurge" type="button" data-i18n="stPurge"></button></div></div>
   <div class="card"><h2 data-i18n="kpCmp"></h2><p class="sub" id="kpCmpSub"></p><div class="scroll"><table class="tbl" id="kpTbl"></table></div></div>
   <div class="grid halves" id="kpLists" style="grid-template-columns:repeat(3,minmax(0,1fr))"></div>
 </section>
@@ -394,6 +400,13 @@ ul.todo li small{color:var(--text-2)}
   <textarea id="modalText" readonly spellcheck="false"></textarea>
   <div class="actions-row"><button class="btn primary" type="button" id="modalCopy" data-i18n="copy"></button><button class="btn" type="button" id="modalDl" data-i18n="download"></button><button class="btn" type="button" id="modalClose" data-i18n="close"></button></div>
 </div></div>
+<div class="modal" id="pmodal" role="dialog" aria-modal="true" aria-labelledby="pTitle">
+  <form class="box pwbox" id="pForm" autocomplete="off" style="width:min(520px,100%)"><h2 id="pTitle"></h2><p class="muted small" id="pNote" style="margin:0"></p>
+  <label class="small" for="pIn1" id="pL1"></label><input type="password" id="pIn1">
+  <label class="small" for="pIn2" id="pL2"></label><input type="password" id="pIn2">
+  <p class="pwerr" id="pErr" role="alert"></p>
+  <div class="actions-row" style="justify-content:flex-end"><button class="btn" id="pCancel" type="button"></button><button class="btn primary" id="pOk" type="submit"></button></div></form>
+</div>
 <div class="toast" id="toast" role="status"></div>
 
 <script>
@@ -410,7 +423,7 @@ ul.todo li small{color:var(--text-2)}
      beta /reports/appCredentialSignInActivities
      beta /auditLogs/signIns (service principal sign-ins, on demand)
    ============================================================ */
-const VERSION = "2.0";
+const VERSION = "2.1";
 const GRAPH = "https://graph.microsoft.com";
 const SCOPES = "openid profile offline_access https://graph.microsoft.com/Application.Read.All https://graph.microsoft.com/AuditLog.Read.All https://graph.microsoft.com/Directory.Read.All";
 const REDIRECT = location.origin + location.pathname;
@@ -427,6 +440,81 @@ const SS = {
   set(k, v){ try{ sessionStorage.setItem("eac." + k, JSON.stringify(v)); }catch{} },
   del(k){ try{ sessionStorage.removeItem("eac." + k); }catch{} }
 };
+/* ---------------- secure store (shared by BrahAgou tools) ----------------
+   Results never sit in clear text in persistent browser storage.
+   - Default: kept for this tab only (sessionStorage), gone when the tab closes.
+   - Opt-in "remember on this device": AES-GCM 256 encrypted in localStorage,
+     key derived from a passphrase with PBKDF2-SHA-256 (310,000 iterations),
+     expires after `days` days. The passphrase is never stored.
+   - purge() removes every key of this tool from both storages.
+   ------------------------------------------------------------------------ */
+function makeSecureStore(prefix, days){
+  const VKEY = prefix + "vault", SKEY = prefix + "session", ITER = 310000, MAXAGE = (days || 30) * 864e5;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const b64 = u8 => { let s = ""; for(let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const ls = { get(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }, set(k, v){ try{ localStorage.setItem(k, v); return true; }catch(e){ return false; } }, del(k){ try{ localStorage.removeItem(k); }catch(e){} } };
+  const ss = { get(k){ try{ return sessionStorage.getItem(k); }catch(e){ return null; } }, set(k, v){ try{ sessionStorage.setItem(k, v); return true; }catch(e){ return false; } }, del(k){ try{ sessionStorage.removeItem(k); }catch(e){} } };
+  let key = null;
+  async function derive(pass, salt){
+    const base = await crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey({name:"PBKDF2", hash:"SHA-256", salt, iterations:ITER}, base, {name:"AES-GCM", length:256}, false, ["encrypt", "decrypt"]);
+  }
+  async function seal(obj, k, salt){
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv}, k, enc.encode(JSON.stringify(obj))));
+    return {v:1, alg:"AES-GCM-256/PBKDF2-SHA256", iter:ITER, salt:b64(salt), iv:b64(iv), ct:b64(ct), exp:Date.now() + MAXAGE};
+  }
+  async function open(env, pass){
+    const k = await derive(pass, unb64(env.salt));
+    const pt = await crypto.subtle.decrypt({name:"AES-GCM", iv:unb64(env.iv)}, k, unb64(env.ct)); // throws on a wrong passphrase
+    return {k, data:JSON.parse(dec.decode(pt))};
+  }
+  function vault(){ try{ const v = JSON.parse(ls.get(VKEY)); if(v && v.exp && v.exp < Date.now()){ ls.del(VKEY); return null; } return v; }catch(e){ return null; } }
+  let salt = null;
+  const api = {
+    /* "session" | "locked" (encrypted data waiting for the passphrase) | "remember" (unlocked, saving encrypted) */
+    get mode(){ return key ? "remember" : (vault() ? "locked" : "session"); },
+    get expires(){ const v = vault(); return v ? v.exp : null; },
+    loadSession(){ try{ return JSON.parse(ss.get(SKEY)); }catch(e){ return null; } },
+    async save(obj){
+      ss.set(SKEY, JSON.stringify(obj));
+      if(key){ const env = await seal(obj, key, salt); if(!ls.set(VKEY, JSON.stringify(env))) throw new Error("storage full"); }
+    },
+    async remember(pass, obj){
+      if(!pass || pass.length < 12) throw new Error("passphrase too short");
+      salt = crypto.getRandomValues(new Uint8Array(16)); key = await derive(pass, salt);
+      await api.save(obj);
+    },
+    async unlock(pass){
+      const v = vault(); if(!v) return null;
+      const r = await open(v, pass); key = r.k; salt = unb64(v.salt);
+      ss.set(SKEY, JSON.stringify(r.data)); return r.data;
+    },
+    forget(){ key = null; salt = null; ls.del(VKEY); },
+    lock(){ key = null; salt = null; },
+    purge(keep){
+      key = null; salt = null;
+      for(const st of [localStorage, sessionStorage]){ try{ Object.keys(st).filter(k => k.startsWith(prefix) && !(keep || []).includes(k)).forEach(k => st.removeItem(k)); }catch(e){} }
+    },
+    /* encrypted envelope helpers for files (exports and protected reports) */
+    async sealFile(obj, pass){ const s = crypto.getRandomValues(new Uint8Array(16)); const env = await seal(obj, await derive(pass, s), s); delete env.exp; env.protected = true; return env; },
+    async openFile(env, pass){ return (await open(env, pass)).data; },
+    isEnvelope: o => !!(o && o.v === 1 && o.ct && o.iv && o.salt)
+  };
+  return api;
+}
+
+/* Sign-in tokens live in memory only: never in localStorage or sessionStorage. */
+const TOK = {v:null};
+/* Scan history and baseline: this tab by default, encrypted on this device on request. */
+const VAULT = makeSecureStore("eac.sec.", 30);
+let STORE = VAULT.loadSession() || {hist:{}, base:{}}, MIGRATED = false;
+(function migrate(){ try{ Object.keys(localStorage).forEach(k => { const m = k.match(/^eac\.(hist|base)\.(.+)$/); if(!m) return;
+  try{ STORE[m[1]][m[2]] = JSON.parse(localStorage.getItem(k)); }catch{} localStorage.removeItem(k); MIGRATED = true; });
+  try{ sessionStorage.removeItem("eac.tok"); }catch{}
+  if(MIGRATED) VAULT.save(STORE); }catch{} })();
+function persist(){ VAULT.save(STORE).catch(() => toast(t("stFull"))); }
 
 /* ---------------- i18n ---------------- */
 const T = {
@@ -551,7 +639,8 @@ en:{
   rs_reviewRole:"Remove Entra role", rs_ownerEsc:"Limit owners (escalation)", rs_redirectWildcard:"Remove wildcard redirect", rs_redirectHttp:"Redirect URIs to https", rs_redirectTakeover:"Check cloud redirect hosts", rs_implicit:"Turn off implicit grant", rs_publicClient:"Turn off public client", rs_ficReview:"Review federated credentials",
   k_roles:"Apps holding a privileged Entra role", k_config:"Apps with a risky configuration",
   navKpi:"KPI tracking",
-  kpIntro:"Save the current state before cleaning up, then compare after. Every scan is also kept in this browser's history (last 8, per tenant).",
+  stTitle:"Storage in this browser", stSub:"Scan history and the baseline stay in this tab only by default and disappear when it closes. Remember them on this device to keep them, encrypted with a passphrase you choose (AES-256). The passphrase is never stored: lose it and the saved data cannot be read. Saved data expires after 30 days. Sign-in tokens are kept in memory only.", stRemember:"Remember on this device (encrypted)", stUnlock:"Unlock saved history", stForget:"Stop remembering", stPurge:"Erase data from this browser", stSession:"This tab only: nothing is kept after the tab closes.", stRemem:"Remembered on this device, encrypted, until {0}.", stLocked:"Encrypted history from an earlier session is saved on this device. Unlock it with its passphrase, or erase it.", pRemTitle:"Remember on this device", pRemNote:"Choose a passphrase of at least 12 characters. It is needed to read the history later and is never stored.", pPass:"Passphrase", pConfirm:"Confirm passphrase", pOk:"OK", pCancel:"Cancel", pShort:"At least 12 characters.", pMismatch:"The two passphrases differ.", pWrong:"Wrong passphrase.", pUnlockTitle:"Unlock saved history", pUnlockNote:"Enter the passphrase chosen when the history was remembered.", stPurged:"Data erased from this browser", stSaved:"Remembered, encrypted, on this device", stForgot:"Saved history erased; it now stays in this tab only", stMigrated:"Unencrypted history from an earlier version was moved out of persistent storage.", stFull:"Browser storage is full: the history was not saved.",
+  kpIntro:"Save the current state before cleaning up, then compare after. Every scan is also kept in this tab (last 8, per tenant); remember them encrypted on this device if you need them later.",
   kpSave:"Current state", kpSaveSub:"Download a snapshot (JSON) of the KPIs and of each app's state. Keep it with your project files: it is your baseline.", kpSaveBtn:"Save a snapshot (JSON)", kpCsvBtn:"Export KPIs (CSV)",
   kpBase:"Baseline", kpLoad:"Load a snapshot…", kpClear:"Clear", kpHist:"History in this browser…", kpNoBase:"No baseline: load a snapshot or pick one from the history.", kpBaseIs:"Baseline taken on {0} ({1} apps, inactive after {2} days).",
   kpBadFile:"This file is not an Entra App Cleanup snapshot.", kpOtherTenant:"Warning: this snapshot comes from another tenant ({0}).", kpLoaded:"Baseline loaded", kpDemoBase:"Demo: a fictitious baseline taken 60 days ago is loaded.",
@@ -708,7 +797,8 @@ fr:{
   rs_reviewRole:"Retirer le rôle Entra", rs_ownerEsc:"Limiter les propriétaires (escalade)", rs_redirectWildcard:"Retirer la redirection joker", rs_redirectHttp:"Redirections en https", rs_redirectTakeover:"Vérifier les hôtes cloud de redirection", rs_implicit:"Désactiver le flux implicite", rs_publicClient:"Désactiver le client public", rs_ficReview:"Revoir les identifiants fédérés",
   k_roles:"Apps détenant un rôle Entra privilégié", k_config:"Apps à la configuration risquée",
   navKpi:"Suivi des KPI",
-  kpIntro:"Enregistrez l'état actuel avant de nettoyer, puis comparez après. Chaque analyse est aussi gardée dans l'historique de ce navigateur (8 dernières, par tenant).",
+  stTitle:"Stockage dans ce navigateur", stSub:"Par défaut, l'historique des analyses et la référence restent dans cet onglet et disparaissent à sa fermeture. Pour les conserver, mémorisez-les sur ce poste, chiffrés avec une phrase secrète de votre choix (AES-256). La phrase secrète n'est jamais enregistrée : sans elle, les données sauvegardées sont illisibles. Elles expirent au bout de 30 jours. Les jetons de connexion restent en mémoire uniquement.", stRemember:"Mémoriser sur ce poste (chiffré)", stUnlock:"Déverrouiller l'historique", stForget:"Ne plus mémoriser", stPurge:"Effacer les données de ce navigateur", stSession:"Cet onglet uniquement : rien n'est conservé après sa fermeture.", stRemem:"Mémorisé sur ce poste, chiffré, jusqu'au {0}.", stLocked:"Un historique chiffré d'une session précédente est sur ce poste. Déverrouillez-le avec sa phrase secrète, ou effacez-le.", pRemTitle:"Mémoriser sur ce poste", pRemNote:"Choisissez une phrase secrète d'au moins 12 caractères. Elle sera demandée pour relire l'historique et n'est jamais enregistrée.", pPass:"Phrase secrète", pConfirm:"Confirmer la phrase secrète", pOk:"OK", pCancel:"Annuler", pShort:"Au moins 12 caractères.", pMismatch:"Les deux phrases secrètes diffèrent.", pWrong:"Phrase secrète incorrecte.", pUnlockTitle:"Déverrouiller l'historique", pUnlockNote:"Saisissez la phrase secrète choisie lors de la mémorisation.", stPurged:"Données effacées de ce navigateur", stSaved:"Mémorisé sur ce poste, chiffré", stForgot:"Historique sauvegardé effacé ; il reste désormais dans cet onglet uniquement", stMigrated:"Un historique non chiffré d'une version précédente a été retiré du stockage persistant.", stFull:"Le stockage du navigateur est plein : l'historique n'a pas été enregistré.",
+  kpIntro:"Enregistrez l'état actuel avant de nettoyer, puis comparez après. Chaque analyse est aussi gardée dans cet onglet (8 dernières, par tenant) ; mémorisez-les chiffrées sur ce poste si vous en avez besoin plus tard.",
   kpSave:"État actuel", kpSaveSub:"Téléchargez une photo (JSON) des KPI et de l'état de chaque app. Gardez-la avec les documents du projet : c'est votre référence.", kpSaveBtn:"Enregistrer une photo (JSON)", kpCsvBtn:"Exporter les KPI (CSV)",
   kpBase:"Référence", kpLoad:"Charger une photo…", kpClear:"Effacer", kpHist:"Historique de ce navigateur…", kpNoBase:"Pas de référence : chargez une photo ou choisissez-en une dans l'historique.", kpBaseIs:"Référence prise le {0} ({1} apps, inactive après {2} jours).",
   kpBadFile:"Ce fichier n'est pas une photo Entra App Cleanup.", kpOtherTenant:"Attention : cette photo vient d'un autre tenant ({0}).", kpLoaded:"Référence chargée", kpDemoBase:"Démo : une référence fictive prise il y a 60 jours est chargée.",
@@ -869,23 +959,23 @@ async function handleRedirect(){
   const j = await r.json();
   if(!r.ok) throw new Error(j.error_description || j.error || r.status);
   const id = jwtPayload(j.id_token || "");
-  SS.set("tok", {at:j.access_token, rt:j.refresh_token || null, exp:Date.now() + (j.expires_in - 60) * 1000,
+  TOK.v = ({at:j.access_token, rt:j.refresh_token || null, exp:Date.now() + (j.expires_in - 60) * 1000,
     tenant:saved.tenant, clientId:saved.clientId, user:id.preferred_username || id.name || "", tid:id.tid || ""});
   return true;
 }
 async function token(){
-  const tk = SS.get("tok"); if(!tk) return null;
+  const tk = TOK.v; if(!tk) return null;
   if(Date.now() < tk.exp) return tk.at;
   if(tk.rt){ // SPA refresh tokens (24 h) must be redeemed from the same origin
     const body = new URLSearchParams({client_id:tk.clientId, grant_type:"refresh_token", refresh_token:tk.rt, scope:SCOPES});
     const r = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tk.tenant)}/oauth2/v2.0/token`,
       {method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"}, body});
-    if(r.ok){ const j = await r.json(); Object.assign(tk, {at:j.access_token, rt:j.refresh_token || tk.rt, exp:Date.now() + (j.expires_in - 60) * 1000}); SS.set("tok", tk); return tk.at; }
+    if(r.ok){ const j = await r.json(); Object.assign(tk, {at:j.access_token, rt:j.refresh_token || tk.rt, exp:Date.now() + (j.expires_in - 60) * 1000}); (TOK.v = tk); return tk.at; }
   }
-  SS.del("tok"); return null;
+  (TOK.v = null); return null;
 }
 function signOut(){
-  const tk = SS.get("tok"); SS.del("tok"); S.raw = null; S.apps = [];
+  const tk = TOK.v; (TOK.v = null); S.raw = null; S.apps = [];
   if(tk){ location.href = `https://login.microsoftonline.com/${encodeURIComponent(tk.tenant)}/oauth2/v2.0/logout?post_logout_redirect_uri=${encodeURIComponent(REDIRECT)}`; }
   else { renderAll(); go("connect"); }
 }
@@ -1032,7 +1122,7 @@ async function scan(){
 
     S.raw = raw; evaluate(); loadBase(); histPush(snapshot()); renderAll(); go("overview");
   }catch(e){
-    if(e.expired){ banner(t("errExpired"), "err"); SS.del("tok"); renderAll(); }
+    if(e.expired){ banner(t("errExpired"), "err"); (TOK.v = null); renderAll(); }
     else banner(t("errGraph", e.message), "err");
     $$("#progress .row.run").forEach(r => prog(r.id.slice(3), "err"));
   }finally{
@@ -1423,7 +1513,7 @@ function renderConnect(){
   $("#fTenant").value = S.cfg.tenant; $("#fClient").value = S.cfg.clientId;
   $("#fInactive").value = S.cfg.inactive; $("#fSoon").value = S.cfg.soon;
   $("#redirUri").textContent = REDIRECT;
-  const tk = SS.get("tok");
+  const tk = TOK.v;
   $("#reloadBtn").hidden = !tk;
   $("#outBtn").hidden = !tk && !S.raw?.demo;
   $("#outBtn").textContent = S.raw?.demo && !tk ? t("demoExit") : t("signOut");
@@ -1703,19 +1793,19 @@ function kpisOf(L){
     noOwner:n(a => a.ownerState !== "ok"), unres:n(a => a.unrestricted), appHigh:n(a => a.appMax >= 3), secrets:sum("validSecrets"), certs:sum("validCerts"), expired:sum("expired"), long:sum("long"),
     roles:n(a => (a.roleMax || 0) >= 3), config:n(a => (a.flags || []).some(f => ["redirect", "takeover", "implicit", "public"].includes(f)))};
 }
-const tenantKey = () => S.raw?.demo ? "demo" : (S.raw?.org?.id || SS.get("tok")?.tid || S.cfg.tenant || "tenant");
+const tenantKey = () => S.raw?.demo ? "demo" : (S.raw?.org?.id || TOK.v?.tid || S.cfg.tenant || "tenant");
 function snapshot(){
   const apps = S.apps.map(minApp);
-  return {tool:"entra-app-cleanup", version:VERSION, takenAt:S.raw.scannedAt, tenant:{id:S.raw.org?.id || SS.get("tok")?.tid || "", name:S.raw.org?.name || S.cfg.tenant || ""},
+  return {tool:"entra-app-cleanup", version:VERSION, takenAt:S.raw.scannedAt, tenant:{id:S.raw.org?.id || TOK.v?.tid || "", name:S.raw.org?.name || S.cfg.tenant || ""},
     inactiveDays:S.cfg.inactive, kpis:kpisOf(apps), apps};
 }
-function histGet(){ return LS.get("hist." + tenantKey(), []); }
+function histGet(){ return STORE.hist[tenantKey()] || []; }
 function histPush(snap){
   let h = histGet().filter(x => x.takenAt !== snap.takenAt); h.unshift(snap); h = h.slice(0, 8);
-  for(let i = h.length; i > 0; i--){ try{ localStorage.setItem("eac.hist." + tenantKey(), JSON.stringify(h.slice(0, i))); return; }catch{} } // shrink if storage is full
+  STORE.hist[tenantKey()] = h; persist();
 }
-function setBase(b){ S.base = b; try{ localStorage.setItem("eac.base." + tenantKey(), JSON.stringify(b)); }catch{} }
-function loadBase(){ S.base = LS.get("base." + tenantKey(), null); }
+function setBase(b){ S.base = b; STORE.base[tenantKey()] = b; persist(); }
+function loadBase(){ S.base = STORE.base[tenantKey()] || null; }
 function demoBaseline(){
   const b = snapshot(); b.takenAt = new Date(Date.now() - 60 * DAY).toISOString();
   b.apps = b.apps.map(a => ({...a, validSecrets:a.validSecrets + (a.risk >= 3 ? 1 : 0), expired:a.expired + (a.expired ? 1 : 0), unrestricted:a.unrestricted || a.tier >= 2,
@@ -1761,14 +1851,14 @@ $("#baseFile").onchange = async e => {
   catch{ toast(t("kpBadFile")); }
 };
 $("#histSel").onchange = e => { const i = e.target.value; if(i === "") return; setBase(histGet()[+i]); toast(t("kpLoaded")); renderKpi(); };
-$("#baseClear").onclick = () => { S.base = null; try{ localStorage.removeItem("eac.base." + tenantKey()); }catch{} renderKpi(); };
+$("#baseClear").onclick = () => { S.base = null; delete STORE.base[tenantKey()]; persist(); renderKpi(); };
 
 /* ---------------- PowerPoint deck ---------------- */
 function loadLib(){ return new Promise((res, rej) => { if(window.PptxGenJS) return res();
-  const urls = ["https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js", "https://unpkg.com/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"];
+  const urls = ["vendor/pptxgen.bundle.js"]; // pptxgenjs 3.12.0 shipped with the page (verified against the npm registry): no script from a CDN
   // Subresource Integrity: the browser refuses the file if a single byte differs from the published pptxgenjs 3.12.0 bundle
   const next = i => { if(i >= urls.length) return rej(new Error("lib")); const s = document.createElement("script"); s.src = urls[i];
-    s.integrity = "sha384-Cck14aA9cifjYolcnjebXRfWGkz5ltHMBiG4px/j8GS+xQcb7OhNQWZYyWjQ+UwQ"; s.crossOrigin = "anonymous"; s.referrerPolicy = "no-referrer"; s.onload = () => window.PptxGenJS ? res() : next(i + 1); s.onerror = () => next(i + 1); document.head.appendChild(s); };
+    if(location.protocol !== "file:"){ s.integrity = "sha384-Cck14aA9cifjYolcnjebXRfWGkz5ltHMBiG4px/j8GS+xQcb7OhNQWZYyWjQ+UwQ"; s.crossOrigin = "anonymous"; } s.onload = () => window.PptxGenJS ? res() : next(i + 1); s.onerror = () => next(i + 1); document.head.appendChild(s); };
   next(0); }); }
 /* The deck is always in English, whatever the page language: recommendations are re-evaluated in English, then restored. */
 async function deck(){
@@ -1785,7 +1875,7 @@ async function buildDeck(){
   const p = new window.PptxGenJS(); p.layout = "LAYOUT_WIDE"; p.author = "Entra App Cleanup"; p.title = t("dTitle");
   const W = 13.333, FONT = "Segoe UI", INK = "242424", MUTE = "616161", BRAND = "0F6CBD", LINE = "E0E0E0";
   const SEVC = ["107C10", "616161", "8A5300", "8A3707", "C50F1F"];
-  const tk = SS.get("tok");
+  const tk = TOK.v;
   const org = S.raw.org?.name || (S.raw.demo ? "Contoso" : (tk?.tenant || S.cfg.tenant || ""));
   const today = fmtDate(new Date().toISOString());
   const A = byRisk(S.apps);
@@ -2009,9 +2099,9 @@ async function demoIps(a){
 $("#demoBtn").onclick = () => { readCfg(); S.raw = demoData(); evaluate(); S.base = demoBaseline(); renderAll(); go("overview"); };
 
 /* ---------------- wiring ---------------- */
-$("#signInBtn").onclick = async () => { readCfg(); const tk = SS.get("tok"); if(tk && tk.clientId === S.cfg.clientId && tk.tenant === S.cfg.tenant && await token()) scan(); else signIn(); };
+$("#signInBtn").onclick = async () => { readCfg(); const tk = TOK.v; if(tk && tk.clientId === S.cfg.clientId && tk.tenant === S.cfg.tenant && await token()) scan(); else signIn(); };
 $("#reloadBtn").onclick = () => { readCfg(); scan(); };
-$("#outBtn").onclick = () => { if(S.raw?.demo && !SS.get("tok")){ S.raw = null; S.apps = []; closeFly(); renderAll(); go("connect"); } else signOut(); };
+$("#outBtn").onclick = () => { if(S.raw?.demo && !TOK.v){ S.raw = null; S.apps = []; closeFly(); renderAll(); go("connect"); } else signOut(); };
 $("#copyRedir").onclick = () => copy(REDIRECT);
 ["#fInactive", "#fSoon"].forEach(id => $(id).onchange = () => { readCfg(); if(S.raw){ evaluate(); renderAll(); } });
 
@@ -2045,6 +2135,30 @@ function renderAll(){
   go(["overview", "apps", "sensitive", "cleanup", "kpi", "connect", "about"].includes(h) ? h : "connect");
 })();
 
+
+/* ---------------- storage in this browser ---------------- */
+function askPass(title, note, confirm, check){ return new Promise(res => { const m = $("#pmodal");
+  $("#pTitle").textContent = title; $("#pNote").textContent = note; $("#pL1").textContent = t("pPass"); $("#pL2").textContent = t("pConfirm");
+  $("#pIn1").value = ""; $("#pIn2").value = ""; $("#pErr").textContent = ""; $("#pL2").hidden = $("#pIn2").hidden = !confirm;
+  $("#pIn1").autocomplete = confirm ? "new-password" : "current-password"; $("#pOk").textContent = t("pOk"); $("#pCancel").textContent = t("pCancel");
+  m.classList.add("on"); setTimeout(() => $("#pIn1").focus(), 30);
+  const done = v => { m.classList.remove("on"); $("#pForm").onsubmit = null; $("#pCancel").onclick = null; $("#pIn1").value = ""; $("#pIn2").value = ""; res(v); };
+  $("#pCancel").onclick = () => done(null);
+  $("#pForm").onsubmit = async e => { e.preventDefault(); const p1 = $("#pIn1").value;
+    if(confirm && p1.length < 12){ $("#pErr").textContent = t("pShort"); return; }
+    if(confirm && p1 !== $("#pIn2").value){ $("#pErr").textContent = t("pMismatch"); return; }
+    $("#pOk").disabled = true; try{ if(check) await check(p1); done(p1); }catch{ $("#pErr").textContent = t("pWrong"); }finally{ $("#pOk").disabled = false; } };
+}); }
+function renderStore(){ const md = VAULT.mode;
+  $("#stState").innerHTML = "<b>" + esc(md === "remember" ? t("stRemem", new Date(VAULT.expires).toLocaleDateString(LANG === "fr" ? "fr-FR" : "en-GB")) : md === "locked" ? t("stLocked") : t("stSession")) + "</b>";
+  $("#stRemember").hidden = md !== "session"; $("#stUnlock").hidden = md !== "locked"; $("#stForget").hidden = md === "session"; }
+$("#stRemember").onclick = async () => { const p = await askPass(t("pRemTitle"), t("pRemNote"), true, async p => { await VAULT.remember(p, STORE); }); if(p){ toast(t("stSaved")); renderStore(); } };
+$("#stUnlock").onclick = async () => { let d = null; await askPass(t("pUnlockTitle"), t("pUnlockNote"), false, async p => { d = await VAULT.unlock(p); });
+  if(d){ const cur = STORE; STORE = {hist:Object.assign({}, d.hist, cur.hist), base:Object.assign({}, d.base, cur.base)}; persist(); if(S.raw){ loadBase(); renderKpi(); } renderStore(); } };
+$("#stForget").onclick = () => { VAULT.forget(); toast(t("stForgot")); renderStore(); };
+$("#stPurge").onclick = () => { VAULT.purge(); try{ Object.keys(localStorage).filter(k => k.startsWith("eac.") && !["eac.lang", "eac.theme"].includes(k)).forEach(k => localStorage.removeItem(k)); }catch{}
+  STORE = {hist:{}, base:{}}; S.base = null; if(S.raw) renderKpi(); renderStore(); toast(t("stPurged")); };
+renderStore(); if(MIGRATED) setTimeout(() => toast(t("stMigrated")), 500);
 </script>
 </body>
 </html>

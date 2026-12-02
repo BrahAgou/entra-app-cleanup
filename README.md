@@ -15,7 +15,7 @@ One HTML page, 100% client-side, read-only. No backend, no telemetry: the data g
 - **Recommendations per app, ranked by criticality**: remove secrets on unused apps, delete, reduce application permissions (with the least-privilege alternative: Sites.Selected, RBAC for Applications in Exchange Online…), replace secrets with certificates or managed identities, require user assignment, review admin consents, user Conditional Access for delegated apps, owners, expiring or useless credentials.
 - **Cross-check in the sign-in logs before deleting**: for each delete candidate (one by one or all at once), reads 30 days of interactive, non-interactive, service principal and managed identity sign-ins where the app is the client or the resource. An app with successful sign-ins in the logs is no longer proposed for deletion.
 - **Conditional Access for workload identities**: for app-only apps, reads the service principal sign-in logs of the last 30 days, lists the source IPs, groups them into ranges, and generates a named location plus a blocking policy in **report-only** mode (JSON and PowerShell). Warnings come first for every app: licence, scope (no multi-tenant apps or managed identities), 30-day window, dynamic IPs, failed-only IPs left out, widened ranges.
-- **KPI tracking**: save a snapshot (JSON) of the current state before cleaning up, reload it later as a baseline and see the change for each KPI (sensitive apps, unused apps with a valid secret, candidates to delete, apps without owner or user restriction, valid and expired secrets…), plus the apps removed, new, or with lower criticality. Every scan is also kept in the browser history (last 8 per tenant). KPIs export to CSV and the deck gets a *Progress since the baseline* slide.
+- **KPI tracking**: save a snapshot (JSON) of the current state before cleaning up, reload it later as a baseline and see the change for each KPI (sensitive apps, unused apps with a valid secret, candidates to delete, apps without owner or user restriction, valid and expired secrets…), plus the apps removed, new, or with lower criticality. Every scan is also kept in this tab (last 8 per tenant), or encrypted on the device if you choose to remember it. KPIs export to CSV and the deck gets a *Progress since the baseline* slide.
 - **Cleanup plan**: four lists in order, plus a PowerShell script where every delete line is **commented out**.
 - **Exports**: full CSV (permissions, consents, owners, credentials, IPs, recommendations) and a **PowerPoint deck in English**, with the tenant logo from Entra company branding, ranked by criticality: summary, progress since the baseline, action plan, apps by criticality, one slide per critical app, warnings before Conditional Access, workload identity proposals, method.
 - English and French, light and dark themes.
@@ -74,7 +74,19 @@ New-MgOauth2PermissionGrant -ClientId $sp.Id -ConsentType AllPrincipals -Resourc
 ## Under the hood
 
 - Microsoft Graph JSON `$batch` (20 requests per call, retry on throttling): application permissions, consents, federated credentials and role assignments are read per app, so the scan scales with the number of apps, not users.
-- The PowerPoint library (pptxgenjs 3.12.0) is only loaded when you export a deck, with Subresource Integrity: the browser refuses it if the CDN serves anything else.
+- The PowerPoint library (pptxgenjs 3.12.0) ships with the page in `docs/vendor/`, checked against the npm registry, and loads with Subresource Integrity: no script comes from a CDN.
+
+## Security and data handling
+
+| Data | Where it lives | Protection |
+| --- | --- | --- |
+| Access and refresh tokens | Page memory only | Never written to `localStorage` or `sessionStorage`; gone on reload or sign-out. The PKCE verifier sits in `sessionStorage` only during the redirect and is deleted right after. |
+| Scan history and baseline | This tab (`sessionStorage`), erased when the tab closes | Opt-in **Remember on this device**: AES-256-GCM, key derived from your passphrase with PBKDF2-SHA256 (310,000 iterations), expires after 30 days. The passphrase is never stored. |
+| Tenant ID, client ID, language, theme | `localStorage` | Not secret; removed by **Erase data from this browser** |
+
+- A Content Security Policy limits connections to `login.microsoftonline.com` and `graph.microsoft.com`, and scripts to the page itself.
+- History saved in clear text by earlier versions is moved out of `localStorage` on the first load.
+- Snapshots you download are clear-text JSON describing your app registrations: treat them as audit documents.
 
 ## Run locally
 
